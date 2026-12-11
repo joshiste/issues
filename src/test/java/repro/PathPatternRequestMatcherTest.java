@@ -1,6 +1,5 @@
 package repro;
 
-import jakarta.servlet.http.HttpServletRequest;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
@@ -15,12 +14,12 @@ class PathPatternRequestMatcherTest {
 
     @Test
     void matches_when_the_parsed_path_is_removed_concurrently() {
-        HttpServletRequest request = new MockHttpServletRequest("GET", "/docs/index.html") {
+        var request = new MockHttpServletRequest("GET", "/docs/index.html") {
             private boolean firstRead = true;
 
             @Override
             public Object getAttribute(String name) {
-                Object value = super.getAttribute(name);
+                var value = super.getAttribute(name);
                 if (ServletRequestPathUtils.PATH_ATTRIBUTE.equals(name) && value != null && firstRead) {
                     firstRead = false;
                     // What DispatcherServlet#doService does on the request thread when the dispatch returns.

@@ -1,7 +1,10 @@
+/*
+ * Copyright 2026 steadybit GmbH. All rights reserved.
+ */
+
 package repro;
 
-import jakarta.servlet.FilterChain;
-import jakarta.servlet.ServletException;
+import jakarta.servlet.Filter;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletRequestWrapper;
 import jakarta.servlet.http.HttpServletResponse;
@@ -18,16 +21,13 @@ import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.servlet.AsyncHandlerInterceptor;
 import org.springframework.web.servlet.HandlerExceptionResolver;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
-import org.springframework.web.util.ServletRequestPathUtils;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Sinks;
 
-import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -37,146 +37,133 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.web.util.ServletRequestPathUtils.PATH_ATTRIBUTE;
+import static org.springframework.web.util.ServletRequestPathUtils.hasParsedRequestPath;
 
 /**
- * The full stack, with the interleaving pinned down by latches. The hooks only decide when each thread proceeds;
- * every call that matters is Spring's own:
+ * Forces the losing interleaving, so this fails on every run. The hooks in {@link Choreography} only decide when each
+ * thread proceeds; every call that matters is Spring's own:
  * <ol>
- * <li>request thread: the handler returns a Flux, ResponseBodyEmitterReturnValueHandler initializes the emitter;
- * an interceptor then emits the first element, whose send runs on the MVC task executor</li>
- * <li>async thread: the send commits the response, HeaderWriterFilter runs the header writer, and
- * PathPatternRequestMatcher's hasParsedRequestPath sees the parsed path</li>
- * <li>request thread: the dispatch unwinds; the ServletRequestPathFilter that Spring Security puts in front of
- * FilterChainProxy removes the parsed path in its finally block</li>
- * <li>async thread: getParsedRequestPath finds it gone and throws</li>
+ * <li>Request thread: the handler has returned the Flux and the emitter is initialized. Emit the first event, whose
+ * send runs on the MVC task executor, and wait for step 2.</li>
+ * <li>Async thread: the send commits the response, HeaderWriterFilter runs the header writer, and
+ * PathPatternRequestMatcher's first read ({@code hasParsedRequestPath}) sees the parsed path. Wait for step 3.</li>
+ * <li>Request thread: the dispatch unwinds, and the ServletRequestPathFilter that Spring Security puts in front of
+ * FilterChainProxy removes the parsed path.</li>
+ * <li>Async thread: the matcher's second read ({@code getParsedRequestPath}) finds the path gone and throws.</li>
  * </ol>
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, classes = {ReproApplication.class, SseHeaderWriterRaceTest.Hooks.class})
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        classes = {ReproApplication.class, SseHeaderWriterRaceTest.Choreography.class})
 class SseHeaderWriterRaceTest {
-    static final AtomicReference<Sinks.Many<ServerSentEvent<String>>> SINK = new AtomicReference<>();
-    static final AtomicReference<Exception> FAILURE = new AtomicReference<>();
-    static volatile CountDownLatch checked;
-    static volatile CountDownLatch removed;
+    static Sinks.One<ServerSentEvent<String>> firstEvent;
+    static CountDownLatch pathCheckedOnAsyncThread;
+    static CountDownLatch pathRemovedOnRequestThread;
+    static final AtomicReference<Exception> failure = new AtomicReference<>();
 
     @LocalServerPort
     int port;
 
     @BeforeEach
     void reset() {
-        checked = new CountDownLatch(1);
-        removed = new CountDownLatch(1);
-        FAILURE.set(null);
+        firstEvent = Sinks.one();
+        pathCheckedOnAsyncThread = new CountDownLatch(1);
+        pathRemovedOnRequestThread = new CountDownLatch(1);
+        failure.set(null);
     }
 
     @Test
-    void first_event_sent_while_dispatch_returns() throws Exception {
+    void stream_opens_when_the_request_thread_unwinds_during_the_first_send() throws Exception {
         var response = HttpClient.newHttpClient().send(
-                HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/controlled"))
+                HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/stream-on-cue"))
                         .header("Accept", MediaType.TEXT_EVENT_STREAM_VALUE).build(),
                 HttpResponse.BodyHandlers.ofString());
 
-        System.out.println("status=" + response.statusCode() + " failure=" + FAILURE.get());
-        assertThat(FAILURE.get()).as("exception raised while sending the first event").isNull();
+        assertThat(failure.get()).as("exception while sending the first event").isNull();
         assertThat(response.statusCode()).isEqualTo(200);
     }
 
     @TestConfiguration
-    static class Hooks implements WebMvcConfigurer {
+    static class Choreography implements WebMvcConfigurer {
 
         @RestController
-        static class ControlledController {
-            @GetMapping(path = "/controlled", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-            Flux<ServerSentEvent<String>> controlled() {
-                Sinks.Many<ServerSentEvent<String>> sink = Sinks.many().unicast().onBackpressureBuffer();
-                SINK.set(sink);
-                return sink.asFlux();
+        static class StreamOnCueController {
+            @GetMapping(path = "/stream-on-cue", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+            Flux<ServerSentEvent<String>> stream() {
+                return firstEvent.asMono().flux();
             }
         }
 
+        /** Step 1. Runs on the request thread after the emitter is initialized, before the dispatch unwinds. */
         @Override
         public void addInterceptors(InterceptorRegistry registry) {
             registry.addInterceptor(new AsyncHandlerInterceptor() {
                 @Override
-                public void afterConcurrentHandlingStarted(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
-                    var sink = SINK.getAndSet(null);
-                    if (sink != null) {
-                        sink.tryEmitNext(ServerSentEvent.builder("hello").build());
-                        sink.tryEmitComplete();
-                        checked.await(5, TimeUnit.SECONDS);
+                public void afterConcurrentHandlingStarted(HttpServletRequest request, HttpServletResponse response, Object handler) {
+                    firstEvent.tryEmitValue(ServerSentEvent.builder("hello").build());
+                    await(pathCheckedOnAsyncThread);
+                }
+            }).addPathPatterns("/stream-on-cue");
+        }
+
+        /**
+         * Step 2. Outermost filter, so HeaderWriterFilter hands this request wrapper to the header writers. Pauses the
+         * async thread right after the matcher's first read of the parsed path.
+         */
+        @Bean
+        FilterRegistrationBean<Filter> pauseAsyncThreadAfterFirstRead() {
+            return filter(Ordered.HIGHEST_PRECEDENCE, (request, response, chain) -> {
+                var requestThread = Thread.currentThread();
+                chain.doFilter(new HttpServletRequestWrapper((HttpServletRequest) request) {
+                    @Override
+                    public Object getAttribute(String name) {
+                        var value = super.getAttribute(name);
+                        if (PATH_ATTRIBUTE.equals(name) && Thread.currentThread() != requestThread
+                                && pathCheckedOnAsyncThread.getCount() > 0) {
+                            pathCheckedOnAsyncThread.countDown();
+                            await(pathRemovedOnRequestThread);
+                        }
+                        return value;
                     }
+                }, response);
+            });
+        }
+
+        /** Step 3. Just outside the security filter chain, so it runs after ServletRequestPathFilter removed the path. */
+        @Bean
+        FilterRegistrationBean<Filter> resumeAsyncThreadAfterRemoval() {
+            return filter(SecurityFilterProperties.DEFAULT_FILTER_ORDER - 1, (request, response, chain) -> {
+                chain.doFilter(request, response);
+                if (!hasParsedRequestPath(request)) {
+                    pathRemovedOnRequestThread.countDown();
                 }
             });
         }
 
-        /** Outside the security filter chain, so HeaderWriterFilter hands this wrapper to the header writers. */
-        @Bean
-        FilterRegistrationBean<OncePerRequestFilter> pauseAfterCheck() {
-            var filter = new OncePerRequestFilter() {
-                @Override
-                protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain) throws ServletException, IOException {
-                    var requestThread = Thread.currentThread();
-                    chain.doFilter(new HttpServletRequestWrapper(request) {
-                        private boolean firstAsyncRead = true;
-
-                        @Override
-                        public Object getAttribute(String name) {
-                            Object value = super.getAttribute(name);
-                            if (ServletRequestPathUtils.PATH_ATTRIBUTE.equals(name) && value != null
-                                    && Thread.currentThread() != requestThread && firstAsyncRead) {
-                                firstAsyncRead = false;
-                                checked.countDown();
-                                try {
-                                    removed.await(5, TimeUnit.SECONDS);
-                                } catch (InterruptedException e) {
-                                    Thread.currentThread().interrupt();
-                                }
-                            }
-                            return value;
-                        }
-                    }, response);
-                }
-            };
-            var registration = new FilterRegistrationBean<OncePerRequestFilter>(filter);
-            registration.setOrder(Ordered.HIGHEST_PRECEDENCE);
-            return registration;
-        }
-
-        /**
-         * Between this test's wrapper and the security filter chain: runs right after the ServletRequestPathFilter that
-         * Spring Security puts in front of FilterChainProxy has removed the parsed path.
-         */
-        @Bean
-        FilterRegistrationBean<OncePerRequestFilter> signalRemoval() {
-            var filter = new OncePerRequestFilter() {
-                @Override
-                protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain) throws ServletException, IOException {
-                    chain.doFilter(request, response);
-                    if (!ServletRequestPathUtils.hasParsedRequestPath(request)) {
-                        removed.countDown();
-                    }
-                }
-            };
-            var registration = new FilterRegistrationBean<OncePerRequestFilter>(filter);
-            registration.setOrder(SecurityFilterProperties.DEFAULT_FILTER_ORDER - 1);
-            return registration;
-        }
-
+        /** Step 4 ends in "Failed to send"; record it for the assertion. */
         @Bean
         HandlerExceptionResolver recordFailure() {
-            return new RecordingResolver();
-        }
-    }
-
-    static class RecordingResolver implements HandlerExceptionResolver, Ordered {
-        @Override
-        public org.springframework.web.servlet.ModelAndView resolveException(HttpServletRequest request, HttpServletResponse response, Object handler, Exception ex) {
-            FAILURE.compareAndSet(null, ex);
-            return null;
+            return (request, response, handler, ex) -> {
+                failure.compareAndSet(null, ex);
+                return null;
+            };
         }
 
-        @Override
-        public int getOrder() {
-            return Ordered.HIGHEST_PRECEDENCE;
+        private static FilterRegistrationBean<Filter> filter(int order, Filter filter) {
+            var registration = new FilterRegistrationBean<>(filter);
+            registration.setOrder(order);
+            return registration;
+        }
+
+        private static void await(CountDownLatch latch) {
+            try {
+                if (!latch.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("The other thread never reached its step");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
         }
     }
 }

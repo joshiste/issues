@@ -1,3 +1,7 @@
+/*
+ * Copyright 2026 steadybit GmbH. All rights reserved.
+ */
+
 package repro;
 
 import org.junit.jupiter.api.Test;
@@ -10,17 +14,15 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.ArrayList;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.TreeMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * No hooks: the plain application from ReproApplication, requested many times. The race window is a few
- * microseconds, so only a small share of requests fail, and how many depends on the machine.
+ * No hooks: many requests to the plain {@code /stream} endpoint of ReproApplication. The race window is a few
+ * microseconds wide, so only a few requests fail, and how many depends on the machine.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, classes = ReproApplication.class)
 class SseHeaderWriterStressTest {
@@ -32,24 +34,21 @@ class SseHeaderWriterStressTest {
 
     @Test
     void every_stream_opens() throws Exception {
-        var client = HttpClient.newBuilder().executor(Executors.newFixedThreadPool(CONCURRENCY)).build();
+        var client = HttpClient.newHttpClient();
         var request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/stream"))
                 .header("Accept", MediaType.TEXT_EVENT_STREAM_VALUE).build();
-        Map<Integer, AtomicInteger> statuses = new ConcurrentHashMap<>();
+
+        var responses = new ArrayList<Future<Integer>>();
         try (var pool = Executors.newFixedThreadPool(CONCURRENCY)) {
-            var futures = new ArrayList<Future<?>>();
-            for (int i = 0; i < REQUESTS; i++) {
-                futures.add(pool.submit(() -> {
-                    var status = client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
-                    statuses.computeIfAbsent(status, s -> new AtomicInteger()).incrementAndGet();
-                    return null;
-                }));
-            }
-            for (var future : futures) {
-                future.get();
+            for (var i = 0; i < REQUESTS; i++) {
+                responses.add(pool.submit(() -> client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode()));
             }
         }
-        System.out.println("statuses after " + REQUESTS + " requests: " + statuses);
-        assertThat(statuses.keySet()).containsOnly(200);
+
+        var requestsByStatus = new TreeMap<Integer, Integer>();
+        for (var response : responses) {
+            requestsByStatus.merge(response.get(), 1, Integer::sum);
+        }
+        assertThat(requestsByStatus).as("requests by HTTP status").containsOnlyKeys(200);
     }
 }

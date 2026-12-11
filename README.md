@@ -1,6 +1,6 @@
 # PathPatternRequestMatcher races the request thread when headers are written on commit
 
-Spring Boot 4.2.0 (Spring Security 7.2.0, Spring Framework 7.1.0), Java 21+.
+Spring Boot 4.2.0 (Spring Security 7.2.0, Spring Framework 7.1.0), Java 25.
 
 `ReproApplication` is the whole application: one security filter chain whose header writer is guarded by a
 `PathPatternRequestMatcher`, and one controller that streams a `Flux` as server-sent events.
